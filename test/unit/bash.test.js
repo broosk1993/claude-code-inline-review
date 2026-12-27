@@ -19,7 +19,7 @@ const posixOnly = { skip: process.platform === 'win32' && 'needs a POSIX shell' 
 
 // Your own git config (hooks, signing, line endings) must not change the outcome.
 const GIT_ENV = {
-  GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_CONFIG_GLOBAL: '/dev/null', // on Windows too: git knows it there, but not os.devNull
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'test',
   GIT_AUTHOR_EMAIL: 'test@example.com',
