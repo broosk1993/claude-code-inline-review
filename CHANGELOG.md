@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0
+
+- Files Claude changes through Bash (a script, `sed -i`, `cp`, `rm`, a
+  formatter) are now reviewed like its other edits, including commands that
+  fail or run in the background. What `git checkout`, `pull`, `stash` and the
+  like bring in is left out, and so is what you save, create, rename or delete in
+  the editor while a command runs. The README lists the limits.
+- **Needs one click after updating:** the extension offers to add the new hook
+  entries (`Bash`, `PostToolUseFailure`, `Stop`) to your Claude Code settings.
+  Choose Update, then start a new Claude Code session. Until then, only Edit,
+  MultiEdit and Write are tracked, as before.
+- If a command throws away your uncommitted changes, that is up for review too,
+  and Reject brings them back.
+- A file Claude deleted can be opened from the review: it shows a diff against
+  nothing, and Reject puts the file back, whether or not its tab is still open.
+- A review is no longer lost when Claude runs `git stash` and later `git stash
+  pop`. Before, one older than ten minutes was dropped while the stash hid it.
+- Rejecting the only change in a file Claude created deletes the file, as
+  rejecting the whole file does. Before, an empty file stayed.
+- Files that are not UTF-8 text are no longer tracked for Edit and Write either.
+  Before, rejecting one change in such a file could damage the rest of it.
+- Setup no longer overwrites a hook matcher you changed in `settings.json` if it
+  covers the needed tools, for example `.*`.
+- New baselines are readable only by you, whatever the file's own permissions.
+
 ## 0.4.2
 
 - Clears the badge an earlier version left on the Source Control icon. The

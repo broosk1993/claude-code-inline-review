@@ -2,7 +2,7 @@
 
 // Review logic with no editor dependency, so it can be tested in plain Node.
 
-const { splitLines } = require('./diff');
+const { splitLines, diffLines } = require('./diff');
 
 /** @typedef {import('./diff').Hunk} Hunk */
 /** @typedef {{ start: { line: number, character: number }, end: { line: number, character: number } }} LineRange */
@@ -56,6 +56,36 @@ function absorbUserEdits(baseline, hunks, changes, eol) {
     changed = true;
   }
   return changed ? lines.join(eol) : null;
+}
+
+/**
+ * For a review that appears while the document has unsaved edits: moves those
+ * edits into the baseline, so they do not show as Claude's. An edit that
+ * touches Claude's changes stays part of them.
+ * @param {string} baseline the file before Claude
+ * @param {string} disk the file with Claude's changes
+ * @param {string} live the document
+ * @param {string} [loaded] the text the document had when it last matched the
+ *   disk. If that is not known, the smaller difference decides; when they are
+ *   equal the document counts as not reloaded, so that nothing gets lost.
+ * @returns {string | null} the new baseline, or null if the document was never
+ *   reloaded: its text is still the one from before Claude, plus your edits
+ */
+function absorbUnsaved(baseline, disk, live, eol, loaded) {
+  const size = (hunks) => hunks.reduce((n, h) => n + h.aLines.length + h.bLines.length, 0);
+  const [was, now, doc] = [baseline, disk, live].map(splitLines);
+  const yours = diffLines(now, doc);
+  if (loaded === undefined ? yours.length > 0 && size(diffLines(was, doc)) <= size(yours) : splitLines(loaded).join('\n') !== now.join('\n')) return null;
+  const claudes = diffLines(was, now);
+  for (const h of yours.reverse()) {
+    const start = h.aStart;
+    const end = start + h.aLines.length;
+    if (claudes.some((c) => (c.bStart < end && hunkEnd(c) > start) || (c.bLines.length === 0 && c.bStart === start && end === start))) continue;
+    let offset = 0;
+    for (const c of claudes) if (hunkEnd(c) <= start) offset += c.aLines.length - c.bLines.length;
+    baseline = replaceLines(baseline, start + offset, h.aLines.length, h.bLines, eol);
+  }
+  return baseline;
 }
 
 /** Offset where each line starts (as many entries as splitLines returns lines). */
@@ -152,6 +182,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 module.exports = {
   absorbUserEdits,
+  absorbUnsaved,
   replaceLines,
   acceptHunkInBaseline,
   rejectHunkInText,

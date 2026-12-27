@@ -9,6 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const setup = require('../src/setup');
 
 const root = path.resolve(__dirname, '..');
 const { name: packageName, version, displayName } = require('../package.json');
@@ -31,22 +32,9 @@ const ext = path.join(bundle, 'extension');
 for (const item of ['package.json', 'README.md', 'CHANGELOG.md', 'LICENSE', 'src', 'hook', 'media']) {
   fs.cpSync(path.join(root, item), path.join(ext, item), { recursive: true });
 }
-fs.writeFileSync(
-  path.join(bundle, 'settings-snippet.json'),
-  JSON.stringify(
-    {
-      permissions: { defaultMode: 'acceptEdits' },
-      hooks: Object.fromEntries(
-        ['PreToolUse', 'PostToolUse'].map((event) => [
-          event,
-          [{ matcher: 'Edit|MultiEdit|Write', hooks: [{ type: 'command', command: 'node "$HOME/.claude/hooks/review-snapshot.js"' }] }],
-        ])
-      ),
-    },
-    null,
-    2
-  ) + '\n'
-);
+const snippet = {};
+setup.mergeSettings(snippet, { command: setup.DEFAULT_COMMAND, acceptEdits: true });
+fs.writeFileSync(path.join(bundle, 'settings-snippet.json'), JSON.stringify(snippet, null, 2) + '\n');
 fs.writeFileSync(
   path.join(bundle, 'INSTALL.txt'),
   `${displayName} ${version}

@@ -159,6 +159,27 @@ test('replaceLines matches split/splice/join on uniform line endings', () => {
   }
 });
 
+test('unsaved edits made after Claude\'s change go into the baseline; those from before it cannot', () => {
+  const base = 'a\nb\nc\nd\ne\n';
+  const disk = 'a\nB1\nB2\nc\nd\n'; // b replaced, e removed
+  assert.equal(model.absorbUnsaved(base, disk, 'mine\na\nB1\nB2\nc!\nd\n', '\n'), 'mine\na\nb\nc!\nd\ne\n');
+  assert.equal(model.absorbUnsaved(base, disk, 'a\nB1 mine\nB2\nc\nd\n', '\n'), base, 'inside Claude\'s change: part of it');
+  assert.equal(model.absorbUnsaved(base, disk, disk, '\n'), base);
+  assert.equal(model.absorbUnsaved(base, disk, 'mine\n' + base, '\n'), null, 'never reloaded');
+});
+
+test('unsaved edits on the very lines Claude changed: the text last loaded tells whose they are', () => {
+  const base = 'a\nb\nc\n';
+  const disk = 'a\nCLAUDE\nc\n';
+  const mine = 'a\nMINE\nc\n';
+  assert.equal(model.absorbUnsaved(base, disk, mine, '\n', base), null, 'typed before, and never reloaded');
+  assert.equal(model.absorbUnsaved(base, disk, mine, '\n', disk), base, 'typed over Claude\'s change: part of it');
+  assert.equal(model.absorbUnsaved(base, disk, mine, '\n'), null, 'not known: nothing may get lost');
+  // Much typed on top of Claude's small change; and Claude's text loaded with other line endings.
+  const much = 'a\nCLAUDE\nc\n' + 'mine\n'.repeat(9);
+  assert.equal(model.absorbUnsaved(base, disk, much, '\n', disk.replace(/\n/g, '\r\n')), base + 'mine\n'.repeat(9));
+});
+
 test('reject in a mixed-ending file leaves the other line endings alone', () => {
   const base = 'a\nb\nc\nd\r\n';
   const now = 'a\nB\nc\nd\r\n';

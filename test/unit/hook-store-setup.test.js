@@ -154,8 +154,11 @@ test('setup: install merges into settings, is idempotent, and only sets acceptEd
   assert.equal(s.model, 'opus');
   assert.equal(s.hooks.PreToolUse.length, 2);
   assert.equal(s.permissions.defaultMode, undefined);
-  assert.equal(s.hooks.PreToolUse[1].matcher, 'Edit|MultiEdit|Write');
+  assert.equal(s.hooks.PreToolUse[1].matcher, 'Edit|MultiEdit|Write|Bash');
   assert.equal(s.hooks.PostToolUse.length, 1, 'PostToolUse reports landed writes');
+  assert.equal(s.hooks.PostToolUseFailure[0].matcher, 'Bash', 'a command that failed may still have changed files');
+  assert.equal(s.hooks.Stop.length, 1);
+  assert.ok(!('matcher' in s.hooks.Stop[0]), 'Stop takes no matcher');
   assert.ok(fs.existsSync(path.join(dir, 'hooks', 'review-snapshot.js')));
   assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('settings.json.backup-')));
 
@@ -178,7 +181,7 @@ test('setup: repairs an old matcher, refuses invalid JSON, uninstalls cleanly', 
   const file = path.join(dir, 'settings.json');
   fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Edit|Write', hooks: [{ type: 'command', command: setup.DEFAULT_COMMAND }] }] } }));
   setup.install({ bundledHook: HOOK, dir });
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).hooks.PreToolUse[0].matcher, 'Edit|MultiEdit|Write');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).hooks.PreToolUse[0].matcher, 'Edit|MultiEdit|Write|Bash');
 
   const done = setup.uninstall({ dir });
   assert.ok(done.length >= 1);
@@ -190,6 +193,39 @@ test('setup: repairs an old matcher, refuses invalid JSON, uninstalls cleanly', 
   assert.throws(() => setup.install({ bundledHook: HOOK, dir }));
   assert.equal(fs.readFileSync(file, 'utf8'), '{ broken', 'an unreadable settings file is never overwritten');
   assert.ok(setup.status(HOOK, dir).settingsError);
+});
+
+test('setup: settings from 0.4 are connected but incomplete, and are completed without touching other hooks', () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'settings.json');
+  const old = { matcher: 'Edit|MultiEdit|Write', hooks: [{ type: 'command', command: setup.DEFAULT_COMMAND }] };
+  const theirs = { hooks: [{ type: 'command', command: 'notify-send done' }] };
+  fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [old], PostToolUse: [old], Stop: [theirs] } }));
+  let st = setup.status(HOOK, dir);
+  assert.equal(st.configured, true);
+  assert.equal(st.reportsLanding, true, 'Edit and Write keep working as before');
+  assert.equal(st.complete, false, 'Bash is missing, so the extension offers the update');
+
+  setup.install({ bundledHook: HOOK, dir });
+  st = setup.status(HOOK, dir);
+  assert.equal(st.complete, true);
+  let s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(s.hooks.PreToolUse.length, 1);
+  assert.equal(s.hooks.Stop.length, 2);
+  assert.deepEqual(s.hooks.Stop[0], theirs);
+
+  setup.uninstall({ dir });
+  s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(s.hooks, { Stop: [theirs] });
+});
+
+test('setup: a matcher you widened yourself is left alone', () => {
+  for (const matcher of ['*', 'Bash|Edit|MultiEdit|NotebookEdit|Write', '.*', '(Multi)?Edit|Write|Bash.*', undefined]) {
+    const settings = { hooks: { PreToolUse: [{ matcher, hooks: [{ type: 'command', command: setup.DEFAULT_COMMAND }] }] } };
+    const notes = setup.mergeSettings(settings, { command: setup.DEFAULT_COMMAND });
+    assert.equal(settings.hooks.PreToolUse[0].matcher, matcher);
+    assert.ok(!notes.some((n) => n.includes('(PreToolUse)') || n.includes('PreToolUse hook')));
+  }
 });
 
 test('setup: recognises the v0.2 hook as ours and out of date', () => {

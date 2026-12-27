@@ -3,6 +3,7 @@
 const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
+const { isUtf8 } = require('buffer');
 const { splitLines, eolOf: eolOfText, diffLines, wordDiff } = require('./diff');
 const model = require('./model');
 const store = require('./store');
@@ -12,11 +13,15 @@ const setup = require('./setup');
 /** @typedef {import('./store').Entry} Entry */
 /**
  * One file's part in an undoable review action.
- * @typedef {{ key: string, path: string, entry: Entry | null, text: string | null, textAfter: string | null | undefined }} FileUndo
+ * wasDeleted: the file was not there before (Claude had deleted it), so undo deletes it again.
+ * lossy: the file was not UTF-8, so its text is not known well enough to write it back.
+ * @typedef {{ key: string, path: string, entry: Entry | null, text: string | null, textAfter: string | null | undefined, wasDeleted?: boolean, lossy?: boolean }} FileUndo
  * @typedef {{ label: string, files: FileUndo[] }} HistoryItem
  */
 
 const BASE_SCHEME = 'claude-review-base';
+/** Query of the empty document shown in place of a file Claude deleted. */
+const DELETED = 'deleted';
 // The hook writes a baseline before Claude's edit lands, so a baseline with
 // no difference is normal for a moment, and for as long as a permission
 // prompt waits. Only after this long is it treated as abandoned.
@@ -34,6 +39,8 @@ const { plural } = model;
 let entries = new Map();
 /** Diff cache: key -> { baseline, text, hunks } */
 const memo = new Map();
+/** Since when a review has shown no difference: key -> time */
+const emptySince = new Map();
 /** Disk reads of files that are not open: key -> { mtimeMs, size, text } */
 const diskCache = new Map();
 /** Open documents under review: key -> { version, text } as of their latest settled change */
@@ -51,6 +58,7 @@ const isOwn = (key) => (ownEdits.get(key) || 0) > 0;
 /** Whether the installed hook reports landed writes (PostToolUse); decides how long an empty review waits. */
 let hookReportsLanding = false;
 let initialized = false;
+const startedAt = Date.now();
 /** @type {string[]} */
 let workspaceRoots = [];
 const threads = new Map(); // key -> Map(threadKey -> CommentThread)
@@ -109,9 +117,7 @@ function readDisk(key, fsPath) {
 
 /** The file as it is now: the open document if there is one, else the disk. '' for a file that was deleted. */
 function currentText(entry) {
-  const doc = openDoc(entry.key);
-  if (doc) return doc.getText();
-  const text = readDisk(entry.key, entry.path);
+  const text = clashing(entry.key) ? readDisk(entry.key, entry.path) : liveText(entry.key, entry.path);
   if (text !== null) return text;
   return entry.existed ? '' : null;
 }
@@ -156,20 +162,83 @@ function baseUri(entry) {
   return vscode.Uri.from({ scheme: BASE_SCHEME, path: fileUri(entry).path, query: 'k=' + encodeURIComponent(entry.key) });
 }
 
+/** Claude deleted the file (rm, git rm), so there is nothing to open. */
+function isDeleted(entry) {
+  return entry.existed && !fs.existsSync(entry.path);
+}
+
+/** The file for the right side of a diff; an empty document if it was deleted. */
+function currentUri(entry) {
+  return isDeleted(entry) ? vscode.Uri.from({ scheme: BASE_SCHEME, path: fileUri(entry).path, query: DELETED }) : fileUri(entry);
+}
+
 function sortedPendingKeys() {
   return [...pending.keys()].sort((a, b) => a.localeCompare(b));
 }
 
 // ---------- baselines ----------
 
+/**
+ * Files Claude changed on disk while the document had unsaved edits of yours,
+ * so the editor did not reload it. The document knows nothing of Claude's
+ * change: the review shows the disk, and Reject waits until you save or revert.
+ */
+const clashes = new Set();
+
+function clashing(key) {
+  const doc = clashes.has(key) && openDoc(key);
+  return !!doc && doc.isDirty;
+}
+
+/** The text of each open document when it last was the one on disk: key -> text */
+const loaded = new Map();
+
+/**
+ * Notes what the editor has loaded or saved. Only while the document says it is
+ * clean, and even then only if it matches the disk: your first keystroke comes
+ * before the document counts as changed.
+ * @param {vscode.TextDocument} doc
+ */
+function rememberLoaded(doc) {
+  if (doc.uri.scheme !== 'file' || doc.isDirty) return;
+  const text = doc.getText();
+  const disk = diskText(doc.uri.fsPath);
+  if (disk !== null && text.replace(/\r\n/g, '\n') === disk.replace(/\r\n/g, '\n')) loaded.set(store.keyOf(doc.uri.fsPath), text);
+}
+
+/**
+ * For Edit, the baseline is there before the change, and what you type goes
+ * into it. For Bash it comes afterwards, so what you typed and did not save
+ * while the command ran is sorted out when it appears.
+ */
+function absorbUnsaved(entry) {
+  const doc = entry.tool === 'Bash' && entry.existed && entry.createdAt >= startedAt ? openDoc(entry.key) : undefined;
+  if (!doc || !doc.isDirty) return;
+  const disk = diskText(entry.path); // null: Claude deleted it
+  const baseline = disk === null ? null : model.absorbUnsaved(entry.content, disk, doc.getText(), eolOfText(entry.content), loaded.get(entry.key));
+  if (baseline === null) {
+    clashes.add(entry.key);
+    vscode.window.showWarningMessage(
+      disk === null
+        ? `Claude deleted ${path.basename(entry.path)} while you have unsaved edits in it. Save to keep the file, or close it without saving to review the deletion.`
+        : `Claude changed ${path.basename(entry.path)} on disk while you have unsaved edits in it. Save to keep yours, or revert the file to review Claude's.`
+    );
+  } else if (baseline !== entry.content) saveBaseline(entry, baseline);
+}
+
 function reloadEntries() {
   const next = store.loadEntries();
+  const isNew = [...next.values()].filter((e) => !entries.has(e.key));
   // Keep in-memory objects where nothing changed, so caches stay warm.
   for (const [key, entry] of next) {
     const prev = entries.get(key);
-    if (prev && prev.content === entry.content && prev.jsonPath === entry.jsonPath) next.set(key, prev);
+    if (prev && prev.content === entry.content && prev.jsonPath === entry.jsonPath) {
+      prev.landedAt = entry.landedAt;
+      next.set(key, prev);
+    }
   }
   entries = next;
+  isNew.forEach(absorbUnsaved);
 }
 
 function saveBaseline(entry, content) {
@@ -178,7 +247,125 @@ function saveBaseline(entry, content) {
   entries.set(entry.key, entry);
 }
 
+/** The file on disk, not what the editor shows. null if there is none, or it cannot be read. */
+function diskText(fsPath) {
+  try {
+    return fs.readFileSync(fsPath, 'utf8').replace(/^\uFEFF/, '');
+  } catch {
+    return null;
+  }
+}
+
+/** Tells the hook about a save or a decision of yours, in case a Bash command of Claude's is running. */
+function noteYourStep(fsPath, step) {
+  try {
+    store.noteYourStep(fsPath, step);
+  } catch (e) {
+    log.warn(`Could not note a change to ${fsPath}: ${e.message || e}`);
+  }
+}
+
+/** Repositories already reported as slow in this window; once is enough. */
+const saidSlow = new Set();
+
+/** Says that changes made by a Bash command are not up for review, and why. */
+function showSkipped(notice) {
+  if (!notice) return;
+  if (notice.reason === 'many') {
+    vscode.window.showWarningMessage(
+      `A Bash command of Claude's changed ${plural(Number(notice.count) || 0, 'file')} in ${notice.root}. That is too many to review here, so none were added; look at them with git.`
+    );
+  } else if (notice.reason === 'big') {
+    vscode.window.showWarningMessage(
+      `${notice.root} is not a git repository and now holds too many files to compare, so files Claude changes there through Bash are missing from the review. Its other edits are not affected.`
+    );
+  } else if (!saidSlow.has(notice.root)) {
+    saidSlow.add(notice.root);
+    vscode.window.showWarningMessage(
+      `git status took too long in ${notice.root}, so files Claude changes there through Bash may be missing from the review. Its other edits are not affected.`
+    );
+  }
+}
+
+/** key -> what was on disk before a save that is under way */
+const saving = new Map();
+
+/** @param {vscode.TextDocument | vscode.NotebookDocument} doc */
+function beforeSave(doc) {
+  if (doc.uri.scheme === 'file' && store.commandsRunning()) saving.set(store.keyOf(doc.uri.fsPath), diskText(doc.uri.fsPath));
+}
+
+/** @param {vscode.TextDocument | vscode.NotebookDocument} doc */
+function afterSave(doc) {
+  if (doc.uri.scheme !== 'file') return;
+  const key = store.keyOf(doc.uri.fsPath);
+  if (clashes.delete(key)) {
+    // You chose your text over Claude's: none of it is left to review.
+    const entry = entries.get(key);
+    if (entry) dropEntry(entry);
+    scheduleRefresh();
+  }
+  // "Save As" gives no notice before it writes: what it replaced is not known.
+  noteYourStep(doc.uri.fsPath, saving.has(key) ? { from: saving.get(key), to: diskText(doc.uri.fsPath) } : { to: diskText(doc.uri.fsPath) });
+  saving.delete(key);
+}
+
+/** The files in a folder you create, rename or delete in the editor (or the one file), as far as they are worth following. */
+function filesUnder(fsPath) {
+  const out = [];
+  const stack = [fsPath];
+  while (stack.length && out.length < 500) {
+    const p = stack.pop();
+    try {
+      const stat = fs.lstatSync(p);
+      if (stat.isFile()) out.push(p);
+      else if (stat.isDirectory() && !['.git', 'node_modules'].includes(path.basename(p))) stack.push(...fs.readdirSync(p).map((name) => path.join(p, name)));
+    } catch {
+      /* gone meanwhile */
+    }
+  }
+  return out;
+}
+
+/** Files about to be deleted in the editor: afterwards a folder can no longer be listed. */
+const deleting = new Map();
+
+/** @param {vscode.FileWillDeleteEvent} e */
+function beforeDelete(e) {
+  if (!store.commandsRunning()) return;
+  for (const uri of e.files) if (uri.scheme === 'file') deleting.set(uri.fsPath, filesUnder(uri.fsPath));
+}
+
+/** @param {vscode.FileDeleteEvent} e */
+function afterDelete(e) {
+  for (const uri of e.files) {
+    for (const p of deleting.get(uri.fsPath) || []) if (!fs.existsSync(p)) noteYourStep(p, { to: null });
+    deleting.delete(uri.fsPath);
+  }
+}
+
+/** @param {vscode.FileCreateEvent} e */
+function afterCreate(e) {
+  if (!store.commandsRunning()) return;
+  for (const uri of e.files) if (uri.scheme === 'file') for (const p of filesUnder(uri.fsPath)) noteYourStep(p, { to: diskText(p) });
+}
+
+/** @param {vscode.FileRenameEvent} e */
+function afterRename(e) {
+  if (!store.commandsRunning()) return;
+  for (const { oldUri, newUri } of e.files) {
+    if (newUri.scheme !== 'file') continue;
+    for (const p of filesUnder(newUri.fsPath)) {
+      const old = path.join(oldUri.fsPath, path.relative(newUri.fsPath, p));
+      if (!fs.existsSync(old)) noteYourStep(old, { to: null });
+      noteYourStep(p, { to: diskText(p) });
+    }
+  }
+}
+
 function dropEntry(entry) {
+  // Before the baseline goes, so the hook never finds neither.
+  noteYourStep(entry.path, { to: diskText(entry.path) });
   store.removeEntry(entry);
   if (entries.get(entry.key) === entry) entries.delete(entry.key);
   memo.delete(entry.key);
@@ -279,12 +466,14 @@ function onDocChange(e) {
   const doc = e.document;
   if (doc.uri.scheme !== 'file') return;
   const key = store.keyOf(doc.uri.fsPath);
+  rememberLoaded(doc);
   if (e.contentChanges.length === 0) {
     // The dirty flag changed.
     if (unsure.has(key) && doc.isDirty) settleUnsure(key, doc, true);
     return;
   }
   diskCache.delete(key);
+  if (clashes.has(key)) return afterDocChange(doc); // its text is not what the baseline is compared with
 
   const q = unsure.get(key);
   if (q) {
@@ -371,6 +560,7 @@ function refreshNow() {
     reloadWanted = false;
     reloadEntries();
   }
+  for (const key of [...clashes]) if (!clashing(key)) clashes.delete(key); // reverted, or closed
   const now = Date.now();
   const next = new Map();
   for (const [key, entry] of entries) {
@@ -379,10 +569,13 @@ function refreshNow() {
     if (hunks.length === 0) {
       // Before Claude's write lands (a permission prompt can take a while)
       // an empty review is normal; only the hook's landed marker says it is done.
+      // It can also be empty for a while: git stash, tests, git stash pop.
+      if (!emptySince.has(key)) emptySince.set(key, now);
       const limit = entry.landedAt || !hookReportsLanding ? STALE_MS : WAITING_MS;
-      if (now - Math.max(entry.createdAt, entry.landedAt || 0) > limit && fullyResolved(entry)) dropEntry(entry);
+      if (now - Math.max(entry.createdAt, entry.landedAt || 0, emptySince.get(key)) > limit && fullyResolved(entry)) dropEntry(entry);
       continue;
     }
+    emptySince.delete(key);
     next.set(key, { entry, hunks });
     if (!announced.has(key)) {
       announced.add(key);
@@ -391,7 +584,7 @@ function refreshNow() {
   }
   pending = next;
   for (const key of [...announced]) if (!pending.has(key)) announced.delete(key);
-  for (const key of [...memo.keys()]) if (!entries.has(key)) memo.delete(key);
+  for (const cache of [memo, emptySince]) for (const key of [...cache.keys()]) if (!entries.has(key)) cache.delete(key);
   for (const doc of vscode.workspace.textDocuments) rememberDoc(doc);
   initialized = true;
   render();
@@ -466,7 +659,7 @@ function decorate(editor) {
   if (doc.uri.scheme !== 'file') return;
   const key = store.keyOf(doc.uri.fsPath);
   const entry = entries.get(key);
-  const hunks = entry && inScope(key) ? hunksOf(entry) : [];
+  const hunks = entry && inScope(key) && !clashing(key) ? hunksOf(entry) : [];
   const added = [];
   const words = [];
   const top = [];
@@ -519,6 +712,7 @@ function syncThreads() {
   const wanted = new Map();
   if (cfg('showRemovedInline', true)) {
     for (const [key, { hunks }] of pending) {
+      if (clashing(key)) continue;
       const m = new Map();
       for (const h of hunks) if (h.aLines.length) m.set(`${h.bStart}|${h.bLines.length}|${h.aLines.join('\n')}`, h);
       wanted.set(key, m);
@@ -574,7 +768,7 @@ const codeLensProvider = {
     if (doc.uri.scheme !== 'file' || !cfg('showCodeLens', true)) return [];
     const key = store.keyOf(doc.uri.fsPath);
     const p = pending.get(key);
-    if (!p) return [];
+    if (!p || clashing(key)) return [];
     const hunks = hunksOf(p.entry);
     if (!hunks.length) return [];
     const u = doc.uri.toString();
@@ -770,14 +964,30 @@ function note(text) {
 
 // ---------- writing files ----------
 
-/** The file's text as you see it: the document while it is live, else the disk (null if the file is gone). */
+/** The file's text as you see it: the document while it is live, else the disk (null if the file is gone, though its tab may still show it). */
 function liveText(key, fsPath) {
   const doc = openDoc(key);
   if (doc && (doc.isDirty || fs.existsSync(fsPath))) return doc.getText();
   return readDisk(key, fsPath);
 }
 
+/**
+ * Whether a text has lost characters, because the file it was read from is not
+ * UTF-8: each of them became U+FFFD.
+ */
+function lostCharacters(fsPath, text) {
+  if (!text || !text.includes('\uFFFD')) return false;
+  try {
+    return !isUtf8(fs.readFileSync(fsPath));
+  } catch {
+    return false; // no such file: the text cannot have come from it
+  }
+}
+
 async function writeFileText(fsPath, text) {
+  if (lostCharacters(fsPath, text)) {
+    throw new Error(`${path.basename(fsPath)} is not UTF-8 text, and writing it here would damage it. Change it in an editor with the right encoding, or with git.`);
+  }
   const key = store.keyOf(fsPath);
   // A document whose file was deleted lingers after its tab closes; recreate
   // the file on disk and let the editor reload it.
@@ -820,7 +1030,8 @@ async function writeFileText(fsPath, text) {
 }
 
 function fileUndo(entry, textBefore = null) {
-  return { key: entry.key, path: entry.path, entry: store.snapshot(entry), text: textBefore, textAfter: undefined };
+  const lossy = lostCharacters(entry.path, textBefore);
+  return { key: entry.key, path: entry.path, entry: store.snapshot(entry), text: textBefore, textAfter: undefined, lossy };
 }
 
 /** @returns {HistoryItem | null} */
@@ -901,6 +1112,9 @@ async function rejectHunk(arg, bStart) {
   const before = currentText(t.entry);
   if (before === null) return;
   const after = model.rejectHunkInText(before, t.hunk, eolFor(t.entry));
+  // Nothing is left of a file Claude created, or all of one it deleted is
+  // back: that is about the file, not only its text.
+  if (clashing(t.key) || isDeleted(t.entry) || (!t.entry.existed && after === '')) return rejectFile(t.key);
   const undo = fileUndo(t.entry, before);
   undo.textAfter = after;
   const item = record('Reject change', [undo]);
@@ -941,8 +1155,12 @@ async function acceptFile(arg) {
   refreshNow();
 }
 
-/** @returns {Promise<FileUndo | null>} what was done, or null if nothing was */
-async function rejectEntry(entry, confirmDelete) {
+/**
+ * @param {{ permanently?: boolean }} answers what you chose for all files, when rejecting several
+ * @returns {Promise<FileUndo | null>} what was done, or null if nothing was
+ */
+async function rejectEntry(entry, confirmDelete, answers = {}) {
+  if (clashing(entry.key)) throw new Error(`${path.basename(entry.path)} has unsaved edits from before Claude changed it. Save or revert it first.`);
   const before = currentText(entry);
   const undo = fileUndo(entry, before);
   if (!entry.existed) {
@@ -960,6 +1178,18 @@ async function rejectEntry(entry, confirmDelete) {
     try {
       await vscode.workspace.fs.delete(uri, { useTrash: true });
     } catch {
+      // A command may have moved the file here from where the hook could not
+      // see it, and then this is the only copy.
+      if (entry.tool === 'Bash' && !answers.permanently && fs.existsSync(entry.path)) {
+        const all = 'Delete this and all others';
+        const ok = await vscode.window.showWarningMessage(
+          `${path.basename(entry.path)} could not be moved to the trash. Delete it permanently?`,
+          { modal: true, detail: 'It appeared while a Bash command of Claude\'s ran. If the command moved it here from another disk, this is the only copy.' },
+          ...(confirmDelete ? ['Delete permanently'] : ['Delete permanently', all])
+        );
+        if (!ok) throw new Error(`${path.basename(entry.path)} was kept: it could not be moved to the trash.`);
+        answers.permanently = ok === all;
+      }
       await vscode.workspace.fs.delete(uri, { useTrash: false }).then(undefined, () => {});
     }
     if (fs.existsSync(entry.path)) throw new Error(`Could not delete ${path.basename(entry.path)}.`);
@@ -972,7 +1202,13 @@ async function rejectEntry(entry, confirmDelete) {
     undo.textAfter = null;
     dropEntry(entry);
   } else {
+    const wasDeleted = isDeleted(entry);
     await writeFileText(entry.path, entry.content);
+    undo.wasDeleted = wasDeleted;
+    if (wasDeleted && entry.executable) {
+      const { mode } = fs.statSync(entry.path);
+      fs.chmodSync(entry.path, mode | ((mode & 0o444) >> 2)); // for whoever may read it
+    }
     undo.textAfter = entry.content;
     settle(entry.key);
   }
@@ -1024,12 +1260,13 @@ async function rejectAll() {
   if (!(await confirmOld(targets))) return;
   const undo = [];
   const failed = [];
+  const answers = {};
   try {
     for (const target of targets) {
       const entry = entries.get(target.key);
       if (!entry) continue; // resolved elsewhere meanwhile
       try {
-        const u = await rejectEntry(entry, false);
+        const u = await rejectEntry(entry, false, answers);
         if (u) undo.push(u);
       } catch (e) {
         failed.push(`${path.basename(target.path)}: ${e.message || e}`);
@@ -1055,17 +1292,18 @@ async function undoLast() {
   for (const f of item.files) {
     if (f.text !== null) {
       const now = liveText(f.key, f.path);
-      if (f.textAfter !== undefined && now !== f.textAfter) {
+      if (f.lossy || (f.textAfter !== undefined && now !== f.textAfter)) {
         skipped.push(path.basename(f.path));
         continue;
       }
-      if (now !== f.text) await writeFileText(f.path, f.text);
+      if (f.wasDeleted) await vscode.workspace.fs.delete(vscode.Uri.file(f.path)); // its text is in the review that comes back
+      else if (now !== f.text) await writeFileText(f.path, f.text);
     }
     if (f.entry) restoreEntry(f.entry);
   }
   refreshNow();
   if (skipped.length) {
-    vscode.window.showWarningMessage(`Undid "${item.label}" except in ${skipped.join(', ')}: changed since, so left as is.`);
+    vscode.window.showWarningMessage(`Undid "${item.label}" except in ${skipped.join(', ')}: changed since, or not UTF-8 text, so left as is.`);
   } else {
     note(`Undid "${item.label}"`);
   }
@@ -1086,6 +1324,7 @@ function reveal(ed, line) {
 async function openAt(key, which) {
   const entry = entries.get(key);
   if (!entry) return;
+  if (isDeleted(entry)) return showDiff(key);
   const ed = await vscode.window.showTextDocument(fileUri(entry), { preview: false });
   const hunks = hunksForKey(key);
   if (!hunks.length) return;
@@ -1128,7 +1367,8 @@ async function showDiff(arg) {
   const key = fileKeyFrom(arg);
   const entry = key && entries.get(key);
   if (!entry) return note('No Claude changes in this file.');
-  await vscode.commands.executeCommand('vscode.diff', baseUri(entry), fileUri(entry), `${path.basename(entry.path)} (Before Claude ↔ Now)`, { preview: true });
+  const now = isDeleted(entry) ? 'Deleted' : 'Now';
+  await vscode.commands.executeCommand('vscode.diff', baseUri(entry), currentUri(entry), `${path.basename(entry.path)} (Before Claude ↔ ${now})`, { preview: true });
 }
 
 async function openChanges() {
@@ -1136,7 +1376,7 @@ async function openChanges() {
   if (!keys.length) return note('No Claude changes to review.');
   const resources = keys.map((k) => {
     const e = pending.get(k).entry;
-    return [fileUri(e), baseUri(e), fileUri(e)];
+    return [fileUri(e), baseUri(e), currentUri(e)];
   });
   try {
     await vscode.commands.executeCommand('vscode.changes', 'Claude Changes', resources);
@@ -1219,7 +1459,7 @@ function checkHook(context) {
     log.warn(`Hook check failed: ${e.message || e}`);
     return;
   }
-  hookReportsLanding = st.complete;
+  hookReportsLanding = st.reportsLanding;
   if (st.outdated) {
     try {
       setup.installHookScript(bundled);
@@ -1228,10 +1468,11 @@ function checkHook(context) {
       log.warn(`Could not update the hook: ${e.message || e}`);
     }
   }
-  if (st.configured && !st.complete && !st.settingsError && !context.globalState.get('claudeReview.upgradeDismissed')) {
+  // The script above updates itself; the settings that say when it runs are yours, so ask.
+  if (st.configured && !st.complete && !st.settingsError && !context.globalState.get('claudeReview.bashUpgradeDismissed')) {
     vscode.window
       .showInformationMessage(
-        'Inline Review for Claude Code: update the Claude Code hook settings? This adds a PostToolUse entry so a review survives a long permission prompt.',
+        'Inline Review for Claude Code: also review files Claude changes through Bash commands? This updates the hook entries in your Claude Code settings (a backup is made). It takes effect in new Claude Code sessions.',
         'Update',
         'Not now',
         "Don't ask again"
@@ -1244,7 +1485,7 @@ function checkHook(context) {
           } catch (e) {
             vscode.window.showErrorMessage(`Could not update the settings: ${e.message || e}`);
           }
-        } else if (pick === "Don't ask again") context.globalState.update('claudeReview.upgradeDismissed', true);
+        } else if (pick === "Don't ask again") context.globalState.update('claudeReview.bashUpgradeDismissed', true);
       });
   }
   if (!st.configured && !st.settingsError && !context.globalState.get('claudeReview.setupDismissed')) {
@@ -1381,16 +1622,32 @@ function activate(context) {
     vscode.workspace.registerTextDocumentContentProvider(BASE_SCHEME, {
       onDidChange: ui.baseChanged.event,
       provideTextDocumentContent(uri) {
-        const entry = entries.get(keyOfUri(uri));
+        const entry = uri.query === DELETED ? null : entries.get(keyOfUri(uri));
         return entry ? entry.content : '';
       },
     }),
     vscode.workspace.onDidChangeTextDocument(onDocChange),
+    vscode.workspace.onWillSaveTextDocument((e) => beforeSave(e.document)),
+    vscode.workspace.onDidSaveTextDocument((d) => {
+      rememberLoaded(d);
+      afterSave(d);
+    }),
+    vscode.workspace.onWillSaveNotebookDocument((e) => beforeSave(e.notebook)),
+    vscode.workspace.onDidSaveNotebookDocument(afterSave),
+    vscode.workspace.onDidCreateFiles(afterCreate),
+    vscode.workspace.onDidRenameFiles(afterRename),
+    vscode.workspace.onWillDeleteFiles(beforeDelete),
+    vscode.workspace.onDidDeleteFiles(afterDelete),
     vscode.workspace.onDidOpenTextDocument((d) => {
       rememberDoc(d);
+      rememberLoaded(d);
       if (d.uri.scheme === 'file' && entries.has(store.keyOf(d.uri.fsPath))) scheduleRefresh();
     }),
-    vscode.workspace.onDidCloseTextDocument((d) => d.uri.scheme === 'file' && docState.delete(store.keyOf(d.uri.fsPath))),
+    vscode.workspace.onDidCloseTextDocument((d) => {
+      if (d.uri.scheme !== 'file') return;
+      docState.delete(store.keyOf(d.uri.fsPath));
+      loaded.delete(store.keyOf(d.uri.fsPath));
+    }),
     vscode.window.onDidChangeVisibleTextEditors(() => scheduleRefresh()),
     vscode.window.onDidChangeActiveTextEditor(() => {
       updateCursorContext();
@@ -1451,9 +1708,11 @@ function activate(context) {
       lastSig = sig;
       scheduleRefresh(true);
     }
+    showSkipped(store.takeSkippedNotice((root) => inWorkspace(store.keyOf(root)) || workspaceRoots.some((w) => w.startsWith(store.keyOf(root) + path.sep)), dir));
   }, 2000);
   context.subscriptions.push({ dispose: () => clearInterval(poll) });
 
+  vscode.workspace.textDocuments.forEach(rememberLoaded);
   reloadEntries();
   refreshNow();
   checkHook(context);

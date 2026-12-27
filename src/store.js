@@ -12,7 +12,7 @@ const crypto = require('crypto');
 /**
  * @typedef {{
  *   path: string, existed: boolean, content: string, createdAt: number,
- *   version?: number, tool?: string, sessionId?: string,
+ *   version?: number, tool?: string, sessionId?: string, executable?: boolean,
  *   jsonPath: string, key: string, landedAt?: number
  * }} Entry
  */
@@ -118,7 +118,7 @@ function serialize(entry) {
 function writeEntry(entry) {
   fs.mkdirSync(path.dirname(entry.jsonPath), { recursive: true });
   const tmp = `${entry.jsonPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(serialize(entry)));
+  fs.writeFileSync(tmp, JSON.stringify(serialize(entry)), { mode: 0o600 });
   fs.renameSync(tmp, entry.jsonPath);
 }
 
@@ -129,6 +129,84 @@ function removeEntry(entry) {
     } catch {
       /* already gone */
     }
+  }
+}
+
+// ---------- Bash commands in progress ----------
+//
+// The hook compares files before and after a Bash command. What you do to a
+// file in between must not be taken for Claude's work, so it is noted here.
+
+const MAX_STEPS = 20;
+
+/** Whether the hook is holding a snapshot, so that steps are worth noting. */
+function commandsRunning(dir = baselineDir()) {
+  try {
+    return fs.readdirSync(path.join(dir, '.calls')).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Must match the hook: identifies a file's text, whatever its line endings. */
+function textKey(text) {
+  return text === null ? 'none' : crypto.createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex');
+}
+
+/**
+ * Notes that you saved a file (`from` is what was on disk before), or that
+ * you reviewed, renamed or deleted it (no `from`: it does not matter what was
+ * there). null is a file that does not exist.
+ *
+ * Saves that follow each other become one step, which lists the keys of all
+ * the texts it replaced: auto-save can save every second. A new step starts
+ * only when something else changed the file in between.
+ * @param {string} fsPath
+ * @param {{ from?: string | null, to: string | null }} step
+ */
+function noteYourStep(fsPath, { from, to }, dir = baselineDir()) {
+  if (!commandsRunning(dir)) return;
+  const real = realPath(fsPath);
+  const file = path.join(dir, '.known', fileNameFor(real));
+  let known = { path: real, steps: [], lostAt: 0 };
+  try {
+    known = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    /* the first one */
+  }
+  const at = Date.now();
+  const last = known.steps[known.steps.length - 1];
+  if (from === undefined) known.steps.push({ at, from: 'any', to });
+  else if (last && textKey(last.to) === textKey(from)) {
+    if (last.from !== 'any' && !last.from.includes(textKey(from))) last.from.push(textKey(from));
+    last.at = at;
+    last.to = to;
+  } else known.steps.push({ at, from: [textKey(from)], to });
+  if (known.steps.length > MAX_STEPS) {
+    // A snapshot older than a lost step leaves the file out: it could take your work for Claude's.
+    known.lostAt = known.steps[known.steps.length - MAX_STEPS - 1].at;
+    known.steps = known.steps.slice(-MAX_STEPS);
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(known), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Takes the hook's note that it could not track a command, if there is one:
+ * { at, root, reason: "many" | "slow" | "big", count? }.
+ * @param {(root: string) => boolean} isMine whether this window shows that folder; if not, the note is left for the one that does
+ */
+function takeSkippedNotice(isMine = () => true, dir = baselineDir()) {
+  const file = path.join(dir, '.bash-skipped');
+  try {
+    const notice = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!isMine(notice.root)) return null;
+    fs.unlinkSync(file);
+    return notice;
+  } catch {
+    return null;
   }
 }
 
@@ -146,6 +224,9 @@ module.exports = {
   loadEntries,
   writeEntry,
   removeEntry,
+  commandsRunning,
+  noteYourStep,
+  takeSkippedNotice,
   snapshot,
   serialize,
   landedAt,

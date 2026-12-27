@@ -7,6 +7,7 @@ const vscode = require('vscode');
 const assert = require('assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const hook = require('../../hook/review-snapshot.js');
 
 const WS = process.env.CIR_E2E_WORKSPACE;
@@ -246,6 +247,281 @@ it('navigation commands walk across files', async () => {
   await vscode.commands.executeCommand('claudeReview.openChanges');
   await vscode.commands.executeCommand('claudeReview.acceptAll');
   await waitForHunks('n1.txt', 0);
+});
+
+/** What Claude Code does around a Bash command; returns what ends it. */
+function claudeRuns(command) {
+  const call = { session_id: 'e2e', cwd: WS, tool_name: 'Bash', tool_use_id: `bash-${Date.now()}`, tool_input: { command } };
+  hook.handle({ ...call, hook_event_name: 'PreToolUse' });
+  return () => hook.handle({ ...call, hook_event_name: 'PostToolUse' });
+}
+
+function commitWorkspace() {
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${path.join(WS, 'no-hooks')}`, ...args], { cwd: WS });
+  if (!fs.existsSync(file('.git'))) git('init', '-q');
+  git('add', '-A');
+  git('commit', '-qm', 'e2e');
+}
+
+it('a file changed by a Bash command is up for review and can be rejected', async () => {
+  fs.writeFileSync(file('sed.txt'), 'one\ntwo\n');
+  fs.writeFileSync(file('sed2.txt'), 'x\n');
+  commitWorkspace();
+  const ed = await openEditor('sed.txt');
+  const end = claudeRuns('python3 change.py');
+  fs.writeFileSync(file('sed.txt'), 'one\nTWO\n');
+  fs.writeFileSync(file('sed2.txt'), 'y\n');
+  end();
+  const p = await waitForHunks('sed.txt', 1);
+  assert.deepEqual(p.hunks[0].aLines, ['two']);
+  await waitForHunks('sed2.txt', 1);
+  await waitForDocText(ed.document, 'one\nTWO\n');
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('sed.txt'));
+  await waitForDocText(ed.document, 'one\ntwo\n');
+  await waitForHunks('sed.txt', 0);
+  await vscode.commands.executeCommand('claudeReview.acceptFile', uriOf('sed2.txt'));
+  await waitForHunks('sed2.txt', 0);
+});
+
+it('a file you save, and a change you accept, while a command runs are not reviewed', async () => {
+  fs.writeFileSync(file('mine.txt'), 'one\n');
+  fs.writeFileSync(file('ok.txt'), 'one\n');
+  commitWorkspace();
+  const end = claudeRuns('cargo test');
+  const ed = await openEditor('mine.txt');
+  await ed.edit((b) => b.insert(new vscode.Position(0, 0), 'mine '));
+  assert.ok(await ed.document.save());
+  claudeWrites('ok.txt', 'two\n');
+  await waitForHunks('ok.txt', 1);
+  await vscode.commands.executeCommand('claudeReview.acceptFile', uriOf('ok.txt'));
+  end();
+  api.refreshNow();
+  assert.deepEqual(api.pendingFiles(), []);
+});
+
+it('a file deleted by a Bash command shows its old text, and reject brings it back', async () => {
+  fs.writeFileSync(file('gone.txt'), 'one\ntwo\n');
+  commitWorkspace();
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  const end = claudeRuns('rm gone.txt');
+  fs.unlinkSync(file('gone.txt'));
+  end();
+  await waitFor('the deletion', () => {
+    api.refreshNow();
+    return api.pendingFiles().some((p) => p.path.endsWith('gone.txt'));
+  });
+  await vscode.commands.executeCommand('claudeReview.nextHunk');
+  const tab = await waitFor('its diff', () => {
+    const t = vscode.window.tabGroups.activeTabGroup.activeTab;
+    return t && t.input instanceof vscode.TabInputTextDiff && t.input;
+  });
+  assert.equal((await vscode.workspace.openTextDocument(tab.original)).getText(), 'one\ntwo\n');
+  assert.equal((await vscode.workspace.openTextDocument(tab.modified)).getText(), '');
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('gone.txt'));
+  assert.equal(fs.readFileSync(file('gone.txt'), 'utf8'), 'one\ntwo\n');
+  await waitForHunks('gone.txt', 0);
+});
+
+it('a file deleted by a Bash command while its tab is open is up for review too', async () => {
+  fs.writeFileSync(file('tab.txt'), 'one\ntwo\n');
+  commitWorkspace();
+  await openEditor('tab.txt');
+  const end = claudeRuns('rm tab.txt');
+  fs.unlinkSync(file('tab.txt'));
+  end();
+  await sleep(1000); // the editor notices the deletion and keeps the tab
+  await waitFor('the deletion', () => {
+    api.refreshNow();
+    return api.pendingFiles().some((p) => p.path.endsWith('tab.txt'));
+  });
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('tab.txt'));
+  assert.equal(fs.readFileSync(file('tab.txt'), 'utf8'), 'one\ntwo\n');
+  await waitForHunks('tab.txt', 0);
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+});
+
+it('files you create, rename and delete in the editor while a command runs are not reviewed', async () => {
+  fs.mkdirSync(file('dir'), { recursive: true });
+  for (const name of ['dir/x.txt', 'dir/y.txt', 'bye.txt']) fs.writeFileSync(file(name), `${name}\n`);
+  commitWorkspace();
+  // The test workspace is in the temp folder, which often has no trash.
+  await vscode.workspace.getConfiguration('files').update('enableTrash', false, vscode.ConfigurationTarget.Global);
+  const end = claudeRuns('cargo test');
+  const apply = async (change) => {
+    const we = new vscode.WorkspaceEdit();
+    change(we);
+    assert.ok(await vscode.workspace.applyEdit(we));
+  };
+  await apply((we) => we.createFile(uriOf('hello.txt')));
+  const ed = await openEditor('hello.txt');
+  await ed.edit((b) => b.insert(new vscode.Position(0, 0), 'mine\n'));
+  assert.ok(await ed.document.save());
+  await apply((we) => we.renameFile(uriOf('dir'), uriOf('moved')));
+  await apply((we) => we.deleteFile(uriOf('bye.txt')));
+  await waitFor('the changes on disk', () => !fs.existsSync(file('bye.txt')) && fs.existsSync(file('moved/x.txt')));
+  await sleep(300); // the editor's events come after the change
+  end();
+  api.refreshNow();
+  assert.deepEqual(api.pendingFiles(), []);
+});
+
+it('undoing the reject of a deletion deletes the file again; its one change can be rejected too', async () => {
+  fs.writeFileSync(file('undo.txt'), 'one\ntwo\n');
+  commitWorkspace();
+  const end = claudeRuns('rm undo.txt');
+  fs.unlinkSync(file('undo.txt'));
+  end();
+  const deletion = () =>
+    waitFor('the deletion', () => {
+      api.refreshNow();
+      return api.pendingFiles().some((p) => p.path.endsWith('undo.txt'));
+    });
+  await deletion();
+  await vscode.commands.executeCommand('claudeReview.rejectHunk', uriOf('undo.txt').toString(), 0);
+  assert.equal(fs.readFileSync(file('undo.txt'), 'utf8'), 'one\ntwo\n');
+  await vscode.commands.executeCommand('claudeReview.undo');
+  assert.ok(!fs.existsSync(file('undo.txt')));
+  await deletion();
+  await vscode.commands.executeCommand('claudeReview.acceptFile', uriOf('undo.txt'));
+  assert.ok(!fs.existsSync(file('undo.txt')));
+  assert.deepEqual(api.pendingFiles(), []);
+});
+
+it('what you typed and did not save while a command ran is not taken for Claude\'s', async () => {
+  fs.writeFileSync(file('typed.txt'), 'one\ntwo\nthree\n');
+  commitWorkspace();
+  const ed = await openEditor('typed.txt');
+  const end = claudeRuns('prettier --write . && npm test');
+  fs.writeFileSync(file('typed.txt'), 'one\nTWO\nthree\n');
+  await waitForDocText(ed.document, 'one\nTWO\nthree\n');
+  await ed.edit((b) => b.insert(new vscode.Position(3, 0), 'mine\n'));
+  assert.ok(ed.document.isDirty);
+  end();
+  const p = await waitForHunks('typed.txt', 1);
+  assert.deepEqual(p.hunks[0].bLines, ['TWO']);
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('typed.txt'));
+  await waitForDocText(ed.document, 'one\ntwo\nthree\nmine\n');
+  await waitForHunks('typed.txt', 0);
+});
+
+it('Claude changes a file on disk under your unsaved edits: neither is lost', async () => {
+  fs.writeFileSync(file('clash.txt'), 'one\ntwo\nthree\n');
+  commitWorkspace();
+  const ed = await openEditor('clash.txt');
+  await ed.edit((b) => b.insert(new vscode.Position(3, 0), 'mine\n'));
+  const end = claudeRuns('sed -i s/two/TWO/ clash.txt');
+  fs.writeFileSync(file('clash.txt'), 'one\nTWO\nthree\n');
+  end();
+  const p = await waitForHunks('clash.txt', 1);
+  assert.deepEqual(p.hunks[0].bLines, ['TWO'], 'the review is of Claude\'s change, not yours');
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('clash.txt'));
+  assert.equal(ed.document.getText(), 'one\ntwo\nthree\nmine\n', 'refused');
+  assert.equal(fs.readFileSync(file('clash.txt'), 'utf8'), 'one\nTWO\nthree\n');
+  await vscode.window.showTextDocument(ed.document);
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+  await waitForDocText(ed.document, 'one\nTWO\nthree\n');
+  await waitForHunks('clash.txt', 1);
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('clash.txt'));
+  await waitForDocText(ed.document, 'one\ntwo\nthree\n');
+  await waitForHunks('clash.txt', 0);
+});
+
+it('your unsaved edit is on the very line Claude changes: it is not shown as Claude\'s', async () => {
+  fs.writeFileSync(file('same.txt'), 'one\ntwo\nthree\n');
+  commitWorkspace();
+  const ed = await openEditor('same.txt');
+  await ed.edit((b) => b.replace(new vscode.Range(1, 0, 1, 3), 'MINE'));
+  const end = claudeRuns('sed -i s/two/CLAUDE/ same.txt');
+  fs.writeFileSync(file('same.txt'), 'one\nCLAUDE\nthree\n');
+  end();
+  const p = await waitForHunks('same.txt', 1);
+  assert.deepEqual(p.hunks[0].bLines, ['CLAUDE']);
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('same.txt'));
+  assert.equal(ed.document.getText(), 'one\nMINE\nthree\n', 'refused');
+  assert.ok(ed.document.isDirty);
+  await vscode.window.showTextDocument(ed.document);
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+  await waitForDocText(ed.document, 'one\nCLAUDE\nthree\n');
+  await vscode.commands.executeCommand('claudeReview.acceptFile', uriOf('same.txt'));
+  await waitForHunks('same.txt', 0);
+});
+
+it('rejecting one change never rewrites a file that is not UTF-8', async () => {
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  fs.writeFileSync(file('latin1.txt'), 'one\ntwo\nthree\nfour\n');
+  claudeWrites('latin1.txt', 'ONE\ntwo\nthree\nfour\n');
+  await waitForHunks('latin1.txt', 1);
+  const latin1 = Buffer.from('ONE\ntwo\nthree\ncaf\xe9\n', 'latin1');
+  fs.writeFileSync(file('latin1.txt'), latin1);
+  const p = await waitForHunks('latin1.txt', 2);
+  // Not awaited: it is over only when its error message is dismissed.
+  vscode.commands.executeCommand('claudeReview.rejectHunk', { kind: 'hunk', key: api.entry(file('latin1.txt')).key, bStart: p.hunks[0].bStart });
+  await sleep(500);
+  assert.deepEqual(fs.readFileSync(file('latin1.txt')), latin1, 'refused');
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('latin1.txt'));
+  await waitForHunks('latin1.txt', 0);
+  assert.equal(fs.readFileSync(file('latin1.txt'), 'utf8'), 'one\ntwo\nthree\nfour\n', 'the whole file can be: its old text is known');
+  await vscode.commands.executeCommand('claudeReview.undo');
+  assert.equal(fs.readFileSync(file('latin1.txt'), 'utf8'), 'one\ntwo\nthree\nfour\n', 'but not undone');
+});
+
+it('a review older than ten minutes survives git stash and stash pop', async () => {
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  fs.writeFileSync(file('stash.txt'), 'one\n');
+  claudeWrites('stash.txt', 'two\n');
+  await waitForHunks('stash.txt', 1);
+  const { jsonPath } = api.entry(file('stash.txt'));
+  fs.writeFileSync(jsonPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(jsonPath, 'utf8')), content: 'one!\n', createdAt: Date.now() - 20 * 60_000 }));
+  const marker = jsonPath.replace(/\.json$/, '.landed');
+  fs.writeFileSync(marker, '');
+  const old = new Date(Date.now() - 20 * 60_000);
+  fs.utimesSync(marker, old, old);
+  await waitFor('the older review', () => {
+    api.refreshNow();
+    return api.entry(file('stash.txt')).createdAt < Date.now() - 19 * 60_000;
+  });
+  fs.writeFileSync(file('stash.txt'), 'one!\n');
+  await waitForHunks('stash.txt', 0);
+  await sleep(300);
+  fs.writeFileSync(file('stash.txt'), 'two\n');
+  await waitForHunks('stash.txt', 1);
+  await vscode.commands.executeCommand('claudeReview.acceptFile', uriOf('stash.txt'));
+});
+
+it('the extension learns that an edit it already knew of has landed', async () => {
+  fs.writeFileSync(file('landed.txt'), 'one\n');
+  hook.snapshot({ tool_name: 'Edit', tool_input: { file_path: file('landed.txt') }, cwd: WS, session_id: 'e2e' });
+  await waitFor('the baseline', () => {
+    api.refreshNow();
+    return api.entry(file('landed.txt'));
+  });
+  assert.ok(!api.entry(file('landed.txt')).landedAt);
+  fs.writeFileSync(file('landed.txt'), 'two\n');
+  hook.landed({ tool_name: 'Edit', tool_input: { file_path: file('landed.txt') }, cwd: WS, session_id: 'e2e' });
+  api.refreshNow();
+  assert.ok(api.entry(file('landed.txt')).landedAt > 0);
+  await vscode.commands.executeCommand('claudeReview.acceptFile', uriOf('landed.txt'));
+});
+
+it('Claude deletes a file in which you have unsaved edits: they are kept', async () => {
+  fs.writeFileSync(file('del.txt'), 'one\n');
+  commitWorkspace();
+  const ed = await openEditor('del.txt');
+  await ed.edit((b) => b.insert(new vscode.Position(1, 0), 'mine\n'));
+  const end = claudeRuns('rm del.txt');
+  fs.unlinkSync(file('del.txt'));
+  end();
+  await waitFor('the deletion', () => {
+    api.refreshNow();
+    return api.pendingFiles().some((p) => p.path.endsWith('del.txt') && p.hunks[0].aLines[0] === 'one');
+  });
+  await vscode.commands.executeCommand('claudeReview.rejectFile', uriOf('del.txt'));
+  assert.equal(ed.document.getText(), 'one\nmine\n', 'refused');
+  assert.ok(await ed.document.save());
+  await waitForHunks('del.txt', 0);
+  assert.equal(fs.readFileSync(file('del.txt'), 'utf8'), 'one\nmine\n');
+  assert.equal(api.entry(file('del.txt')), null);
 });
 
 /** Puts the state a skipped test would have left behind, so later tests see what they expect. */

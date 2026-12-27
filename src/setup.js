@@ -9,7 +9,14 @@ const os = require('os');
 const path = require('path');
 
 const HOOK_FILE = 'review-snapshot.js';
-const MATCHER = 'Edit|MultiEdit|Write';
+const MATCHER = 'Edit|MultiEdit|Write|Bash';
+/**
+ * The events the hook runs on, and the tools it needs there. A Bash command
+ * that exits with an error reports PostToolUseFailure instead of PostToolUse;
+ * Stop is not about a tool, so it takes no matcher.
+ * @type {Record<string, string | null>}
+ */
+const EVENTS = { PreToolUse: MATCHER, PostToolUse: MATCHER, PostToolUseFailure: 'Bash', Stop: null };
 const DEFAULT_COMMAND = `node "$HOME/.claude/hooks/${HOOK_FILE}"`;
 
 function claudeDir(env = process.env) {
@@ -53,37 +60,49 @@ function readSettings(file) {
   return parsed;
 }
 
+/** The settings group that runs our hook on an event, if any. */
+function ourGroup(settings, event) {
+  const groups = settings && settings.hooks && Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
+  return groups.find((g) => Array.isArray(g && g.hooks) && g.hooks.some((h) => isOurCommand(h && h.command)));
+}
+
+/** Whether a group's matcher runs for every tool the hook needs. One you widened yourself is fine. */
+function covers(group, matcher) {
+  const has = group.matcher;
+  if (matcher === null || has === undefined || has === '' || has === '*') return true;
+  try {
+    const pattern = new RegExp(`^(?:${has})$`); // Claude Code reads a matcher as a regular expression
+    return matcher.split('|').every((tool) => pattern.test(tool));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Adds the hook to settings (or repairs its matcher), and optionally sets
  * permissions.defaultMode to acceptEdits. Returns what changed.
  * @param {any} settings mutated in place
  * @param {{ command: string, acceptEdits?: boolean }} opts
  */
-const EVENTS = ['PreToolUse', 'PostToolUse'];
-
-function hasOurHook(settings, event) {
-  const groups = settings && settings.hooks && Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
-  return groups.some((g) => Array.isArray(g && g.hooks) && g.hooks.some((h) => isOurCommand(h && h.command)));
-}
-
 function mergeSettings(settings, { command, acceptEdits = false }) {
   const notes = [];
   settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
-  for (const event of EVENTS) {
+  for (const [event, matcher] of Object.entries(EVENTS)) {
     const groups = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
     settings.hooks[event] = groups;
-    const ours = groups.find((g) => Array.isArray(g && g.hooks) && g.hooks.some((h) => isOurCommand(h && h.command)));
+    const group = { ...(matcher === null ? {} : { matcher }), hooks: [{ type: 'command', command }] };
+    const ours = ourGroup(settings, event);
     if (!ours) {
-      groups.push({ matcher: MATCHER, hooks: [{ type: 'command', command }] });
+      groups.push(group);
       notes.push(`added the review hook (${event})`);
-    } else if (ours.matcher !== MATCHER) {
+    } else if (!covers(ours, matcher)) {
       if (ours.hooks.length === 1) {
-        ours.matcher = MATCHER;
+        ours.matcher = matcher;
       } else {
         ours.hooks = ours.hooks.filter((h) => !isOurCommand(h && h.command));
-        groups.push({ matcher: MATCHER, hooks: [{ type: 'command', command }] });
+        groups.push(group);
       }
-      notes.push(`set the ${event} hook matcher to ${MATCHER}`);
+      notes.push(`set the ${event} hook matcher to ${matcher}`);
     }
   }
   if (acceptEdits) {
@@ -100,7 +119,7 @@ function mergeSettings(settings, { command, acceptEdits = false }) {
 function unmergeSettings(settings) {
   if (!settings || !settings.hooks || typeof settings.hooks !== 'object') return false;
   let removed = false;
-  for (const event of EVENTS) {
+  for (const event of Object.keys(EVENTS)) {
     const groups = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : null;
     if (!groups) continue;
     for (const g of groups) {
@@ -180,13 +199,18 @@ function status(bundledHook, dir = claudeDir()) {
     /* not installed */
   }
   let configured = false;
+  let reportsLanding = false;
   let complete = false;
   let mode;
   let settingsError = null;
   try {
     const s = readSettings(settingsPath(dir));
-    configured = hasOurHook(s, 'PreToolUse');
-    complete = configured && hasOurHook(s, 'PostToolUse');
+    configured = !!ourGroup(s, 'PreToolUse');
+    reportsLanding = configured && !!ourGroup(s, 'PostToolUse');
+    complete = Object.entries(EVENTS).every(([event, matcher]) => {
+      const group = ourGroup(s, event);
+      return !!group && covers(group, matcher);
+    });
     mode = s.permissions && s.permissions.defaultMode;
   } catch (e) {
     settingsError = e.message;
@@ -199,7 +223,9 @@ function status(bundledHook, dir = claudeDir()) {
     /** The installed hook is ours and older than the bundled one. */
     outdated: !!installedVersion && compareVersions(installedVersion, bundledVersion) < 0,
     configured,
-    /** Both PreToolUse and PostToolUse are wired. */
+    /** PostToolUse is wired too, so landed writes are marked. */
+    reportsLanding,
+    /** Every event is wired, for every tool: false for settings written before 0.5.0, which leave out Bash. */
     complete,
     defaultMode: mode,
     settingsError,
@@ -257,6 +283,7 @@ function uninstall({ dir = claudeDir(), removeBaselines = false, baselinesDir } 
 module.exports = {
   HOOK_FILE,
   MATCHER,
+  EVENTS,
   DEFAULT_COMMAND,
   claudeDir,
   hookPath,
