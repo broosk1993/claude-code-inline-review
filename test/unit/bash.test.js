@@ -527,7 +527,9 @@ test('Bash: a command in the background is looked at again, until it is too old'
   const [name] = p.openCalls();
   const file = path.join(hook.callsDir(p.dir), name);
   const call = JSON.parse(fs.readFileSync(file, 'utf8'));
-  fs.writeFileSync(file, JSON.stringify({ ...call, startedAt: call.startedAt - 31 * 60_000 }));
+  // The last look was long ago too: macOS moves a file's time of creation back with its time of change.
+  const roots = call.roots.map((r) => ({ ...r, since: r.since - 31 * 60_000 }));
+  fs.writeFileSync(file, JSON.stringify({ ...call, roots, startedAt: call.startedAt - 31 * 60_000 }));
   p.write('c.txt', 'C\n');
   p.write('late.txt', 'found late\n');
   const inTime = new Date(call.startedAt - 5 * 60_000);

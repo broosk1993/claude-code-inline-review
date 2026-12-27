@@ -272,6 +272,8 @@ leaves out:
   names (rule 3), as in `git stash pop && prettier --write .`;
 - files a background command deleted since the last comparison, when the next one
   comes after its 30 minutes: a deleted file has no time to go by;
+- on macOS, new files that are given an old time of change (`tar x`, `cp -p`): that
+  moves their time of creation back too, so they look moved in;
 - tracked files marked `skip-worktree` or `assume-unchanged`, and names with a
   line break;
 - what has no lines to show: an empty file created or deleted, line endings
